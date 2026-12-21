@@ -1,0 +1,66 @@
+name: Mutation testing
+
+# Pull requests: the files they change. Every week, or by hand: everything.
+on:
+  pull_request:
+    paths: ["Sources/**.swift"]
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutation-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MUTER_VERSION: "17"
+  MUTER_SHA256: 77d8fd147fadb25d838e8673cfc78747bf6f17c1b73727197b77c20e3ab54210
+
+jobs:
+  mutation:
+    name: mutation (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [AgentKit, AgentKitACP]
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Files to mutate
+        id: files
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [ -n "$BASE" ]; then
+            files=$(git diff --name-only --diff-filter=d "$BASE...HEAD" -- "Sources/$TARGET/")
+          else
+            files=$(git ls-files "Sources/$TARGET/")
+          fi
+          echo "list=$(echo "$files" | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
+      - name: Install Muter
+        if: steps.files.outputs.list != ' '
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://github.com/muter-mutation-testing/muter/releases/download/$MUTER_VERSION/muter-$MUTER_VERSION-macos-universal.tar.gz"
+          echo "$MUTER_SHA256  muter-$MUTER_VERSION-macos-universal.tar.gz" | shasum -a 256 -c
+          mkdir muter && tar xzf "muter-$MUTER_VERSION-macos-universal.tar.gz" -C muter
+          echo "$RUNNER_TEMP/muter" >> "$GITHUB_PATH"
+      - name: Mutate
+        if: steps.files.outputs.list != ' '
+        env:
+          FILES: ${{ steps.files.outputs.list }}
+        # Split on spaces on purpose: one argument per file.
+        run: scripts/mutation.sh $FILES
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.files.outputs.list != ' '
+        with:
+          name: mutation-${{ matrix.target }}
+          path: muter-report.json
+          if-no-files-found: ignore
