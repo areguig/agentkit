@@ -1,0 +1,13 @@
+# Changelog
+
+Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor version may change the API.
+
+## 0.1.0
+
+First release.
+
+- `AgentSession`: one protocol for a live conversation with an agent, with its replies, tool activity and approvals.
+- `AcpSession`: an agent over the Agent Client Protocol, started as a child process, with model and option switching, MCP servers, and picking up an earlier session.
+- `AgentPreset`: tested commands for Claude, Codex, Copilot, opencode, omp and Hermes.
+- `MCPRegistration`: adds an app's local MCP server to omp and Claude Code.
+- `LoginShell`, `ProcessRun` and `AgentLog`: what an app opened from Finder needs to run command line agents.
