@@ -1,0 +1,11 @@
+executable: /usr/bin/swift
+arguments:
+- test
+exclude:
+- Tests
+- .build
+# Only written to the system log.
+excludeCalls:
+- notice
+- stray
+mutationTestWorkers: 3
