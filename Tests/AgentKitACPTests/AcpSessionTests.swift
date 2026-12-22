@@ -78,7 +78,7 @@ struct AcpSessionTests {
 
     @Test func speakingEndsTheAgentsOwnTurn() async throws {
         let agent = FakeAgent()
-        let session = session(agent, quiet: .seconds(30))
+        let session = session(agent, quiet: .seconds(300))
         await agent.handshake()
         var own = session.ownTurns.makeAsyncIterator()
         agent.update(#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}"#)
@@ -646,7 +646,7 @@ struct AcpSessionTests {
 
     @Test func theAgentGoingAwayEndsItsOwnTurn() async throws {
         let agent = FakeAgent()
-        let session = session(agent, quiet: .seconds(30))
+        let session = session(agent, quiet: .seconds(300))
         await agent.handshake()
         var own = session.ownTurns.makeAsyncIterator()
         agent.update(#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}"#)
@@ -657,7 +657,7 @@ struct AcpSessionTests {
 
     @Test func anInterruptEndsTheAgentsOwnTurn() async throws {
         let agent = FakeAgent()
-        let session = session(agent, quiet: .seconds(30))
+        let session = session(agent, quiet: .seconds(300))
         await agent.handshake()
         var own = session.ownTurns.makeAsyncIterator()
         agent.update(#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}"#)

@@ -101,8 +101,9 @@ struct ProcessChannelTests {
         #expect(throws: AgentStopped.self) { try channel.send(Data("x".utf8)) }
     }
 
+    /// The agent would outlast the time limit on its own.
     @Test func closingEndsTheAgent() async throws {
-        let channel = try ProcessChannel(command: ["sleep", "50"], directory: nil, environment: nil, errorLog: nil)
+        let channel = try ProcessChannel(command: ["sleep", "300"], directory: nil, environment: nil, errorLog: nil)
         channel.close()
         for try await _ in channel.lines { Issue.record("unexpected line") }
     }
