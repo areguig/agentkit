@@ -8,9 +8,11 @@ import Testing
 struct AcpSessionTests {
     private func session(
         _ agent: FakeAgent, preamble: String? = "You are heard by voice.",
-        quiet: Duration = .milliseconds(50)
+        quiet: Duration = .milliseconds(50), stopLimit: Duration = .seconds(300)
     ) -> AcpSession {
-        AcpSession(channel: agent, settings: .init(directory: "/work", preamble: preamble, ownTurnQuiet: quiet))
+        var settings = AcpSession.Settings(directory: "/work", preamble: preamble, ownTurnQuiet: quiet)
+        settings.stopLimit = stopLimit
+        return AcpSession(channel: agent, settings: settings)
     }
 
     @Test func startsWithInitializeThenANewSessionInTheFolder() async {
@@ -364,19 +366,157 @@ struct AcpSessionTests {
 
     // MARK: Turns that overlap
 
-    @Test func askingAgainInterruptsTheReplyStillRunning() async throws {
-        let agent = FakeAgent()
-        let session = session(agent)
+    /// Asks, and lets the agent start on it.
+    private func busy(_ agent: FakeAgent, _ session: AcpSession) async throws -> (turn: AgentTurn, prompt: FakeAgent.Message) {
         await agent.handshake()
-        let first = try session.ask("Long task")
-        _ = await agent.next()
+        let turn = try session.ask("Long task")
+        return (turn, await agent.next())
+    }
+
+    private static func text(_ text: String) -> String {
+        #"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\#(text)"}}"#
+    }
+
+    private static let permission =
+        #"{"jsonrpc":"2.0","id":"p","method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"t","title":"rm"},"options":[{"optionId":"a","name":"","kind":"allow_once"}]}}"#
+    private static let cancelled = #"{"stopReason":"cancelled"}"#
+    private static let done = #"{"stopReason":"end_turn"}"#
+
+    @Test func askingAgainInterruptsTheReplyAndWaitsForTheAgentToStop() async throws {
+        let agent = FakeAgent()
+        let session = session(agent, preamble: nil)
+        let (first, long) = try await busy(agent, session)
         let second = try session.ask("Something else")
         #expect(try await collect(first).isEmpty)
         #expect(await agent.next().method == "session/cancel")
+
+        // A request here would come before the prompt, had it been sent already.
+        agent.update(Self.text("Late"))
+        agent.say(#"{"jsonrpc":"2.0","id":"probe","method":"fs/read_text_file","params":{}}"#)
+        #expect(await agent.next().id as? String == "probe")
+
+        agent.answer(long, Self.cancelled)
         let prompt = await agent.next()
         #expect(prompt.texts == ["Something else"])
-        agent.answer(prompt, #"{"stopReason":"end_turn"}"#)
+        agent.update(Self.text("Sure"))
+        agent.answer(prompt, Self.done)
+        #expect(try await collect(second) == [.text("Sure")])
+        session.stop()
+    }
+
+    @Test func messagesThatWaitForTheAgentToStopGoTogetherInOrder() async throws {
+        let agent = FakeAgent()
+        let session = session(agent, preamble: nil)
+        let (_, long) = try await busy(agent, session)
+        let second = try session.ask("Use Postgres")
+        let third = try session.ask("And keep the tests")
+        let fourth = try session.ask("Go")
         #expect(try await collect(second).isEmpty)
+        #expect(try await collect(third).isEmpty)
+        // One cancel for the one prompt it has.
+        #expect(await agent.next().method == "session/cancel")
+        agent.answer(long, Self.cancelled)
+        let prompt = await agent.next()
+        #expect(prompt.texts == ["Use Postgres", "And keep the tests", "Go"])
+        agent.update(Self.text("On it"))
+        agent.answer(prompt, Self.done)
+        #expect(try await collect(fourth) == [.text("On it")])
+
+        _ = try session.ask("Thanks")
+        #expect(await agent.next().texts == ["Thanks"])
+        session.stop()
+    }
+
+    @Test func aMessageInterruptedWhileItWaitsIsNeverSent() async throws {
+        let agent = FakeAgent()
+        let session = session(agent, preamble: nil)
+        let (_, long) = try await busy(agent, session)
+        let dropped = try session.ask("Delete the folder")
+        #expect(await agent.next().method == "session/cancel")
+        session.interrupt()
+        #expect(try await collect(dropped).isEmpty)
+        agent.answer(long, Self.cancelled)
+        _ = try session.ask("Hello")
+        #expect(await agent.next().texts == ["Hello"])
+        session.stop()
+    }
+
+    /// A cancel that overtook its prompt would leave a message you stopped running.
+    @Test func anInterruptAsThePromptIsWrittenIsSentAfterIt() async throws {
+        let agent = FakeAgent()
+        let session = session(agent, preamble: nil)
+        await agent.handshake()
+        agent.onSend = { line in
+            guard String(decoding: line, as: UTF8.self).contains(#"session\/prompt"#) else { return }
+            let interrupted = DispatchSemaphore(value: 0)
+            Thread.detachNewThread {
+                session.interrupt()
+                interrupted.signal()
+            }
+            // Time to overtake, if it can; when it has to wait for this write, that's the point.
+            _ = interrupted.wait(timeout: .now() + 0.3)
+        }
+        let turn = try session.ask("Delete the folder")
+        #expect(await agent.next().method == "session/prompt")
+        #expect(await agent.next().method == "session/cancel")
+        #expect(try await collect(turn).isEmpty)
+        session.stop()
+    }
+
+    @Test func anAgentThatNeverConfirmsItStoppedStillHearsYou() async throws {
+        let agent = FakeAgent()
+        let session = session(agent, preamble: nil, stopLimit: .milliseconds(50))
+        let (_, long) = try await busy(agent, session)
+        let second = try session.ask("Still there?")
+        #expect(await agent.next().method == "session/cancel")
+        let prompt = await agent.next()
+        #expect(prompt.texts == ["Still there?"])
+        // Its answer to the first one, late, doesn't end the second.
+        agent.answer(long, Self.cancelled)
+        agent.update(Self.text("Yes"))
+        agent.answer(prompt, Self.done)
+        #expect(try await collect(second) == [.text("Yes")])
+        session.stop()
+    }
+
+    /// The agent waits for the answer before it stops, and you wait for the agent.
+    @Test func anApprovalAskedWhileStoppingIsCancelledAndNotShown() async throws {
+        let agent = FakeAgent()
+        let session = session(agent, preamble: nil)
+        let (_, long) = try await busy(agent, session)
+        let second = try session.ask("Something else")
+        #expect(await agent.next().method == "session/cancel")
+        agent.say(Self.permission)
+        let answer = await agent.next()
+        #expect(answer.id as? String == "p")
+        #expect(answer.result["outcome"] as? [String: String] == ["outcome": "cancelled"])
+        agent.answer(long, Self.cancelled)
+        agent.answer(await agent.next(), Self.done)
+        #expect(try await collect(second).isEmpty)
+        session.stop()
+    }
+
+    @Test func anInterruptCancelsTheApprovalOfTheAgentsOwnTurn() async throws {
+        let agent = FakeAgent()
+        let session = session(agent, quiet: .seconds(300))
+        await agent.handshake()
+        var own = session.ownTurns.makeAsyncIterator()
+        agent.say(Self.permission)
+        _ = try #require(await own.next())
+        session.interrupt()
+        let answer = await agent.next()
+        #expect(answer.id as? String == "p")
+        #expect(answer.result["outcome"] as? [String: String] == ["outcome": "cancelled"])
+        session.stop()
+    }
+
+    @Test func theAgentGoingAwayFailsTheMessageThatWaits() async throws {
+        let agent = FakeAgent()
+        let session = session(agent)
+        _ = try await busy(agent, session)
+        let waiting = try session.ask("Something else")
+        agent.close()
+        await #expect(throws: AgentStopped.self) { _ = try await collect(waiting) }
         session.stop()
     }
 
@@ -471,9 +611,9 @@ struct AcpSessionTests {
         #expect(await agent.next().result["outcome"] as? [String: String] == ["outcome": "cancelled"])
         #expect(await agent.next().method == "session/cancel")
         try session.answer(request, decision: .allowOnce)
-        // Nothing for the late answer: the next message is the next prompt.
-        _ = try session.ask("Next")
-        #expect(await agent.next().method == "session/prompt")
+        // Nothing for the late answer: the next message answers the agent's next request.
+        agent.say(#"{"jsonrpc":"2.0","id":"probe","method":"fs/read_text_file","params":{}}"#)
+        #expect(await agent.next().id as? String == "probe")
         session.stop()
     }
 
