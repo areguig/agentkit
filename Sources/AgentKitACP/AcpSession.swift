@@ -4,9 +4,10 @@ import Synchronization
 
 /// A session with any agent that speaks the Agent Client Protocol.
 ///
-/// Your turn is a `session/prompt` request: what the agent sends while it runs answers you. What it sends with no
-/// prompt running, such as the result of background work, is a turn of its own; ACP v1 marks no end for those, so
-/// one ends after `ownTurnQuiet` without news, or at your next turn.
+/// Your turn is a `session/prompt` request: what the agent sends while it runs answers you. The agent gets one prompt
+/// at a time: asked while it's still stopping the last one, it hears you once it has. What it sends with no prompt
+/// running, such as the result of background work, is a turn of its own; ACP v1 marks no end for those, so one ends
+/// after `ownTurnQuiet` without news, or at your next turn.
 ///
 /// With `reopening` set, it picks up a session that already exists, such as one you went on with in the agent's
 /// own CLI: through `session/resume` when the agent offers it, else `session/load`, whose replay of the history
@@ -19,6 +20,8 @@ public final class AcpSession: AgentSession {
         public var preamble: String?
         public var mcpServers: [MCPServer]
         public var ownTurnQuiet: Duration
+        /// How long your next message waits for the agent to confirm it stopped the last one; then it's sent anyway.
+        public var stopLimit = Duration.seconds(10)
         /// Chosen as the session starts, by the name or id the agent gives it; unset keeps the agent's default.
         public var model: String?
         public var thinking: String?
@@ -51,6 +54,10 @@ public final class AcpSession: AgentSession {
     private struct State {
         var sessionID: String?
         var prompt: Prompt?
+        /// The prompt the agent was sent and hasn't answered; not the one above while it's still stopping an earlier one.
+        var unanswered: UUID?
+        /// What you said that the agent wasn't sent yet, in order.
+        var unsent: [String] = []
         var own: AgentTurn.Continuation?
         /// Bumped by every update to an own turn, so only the last one's quiet timer ends it.
         var ownNews = 0
@@ -59,12 +66,15 @@ public final class AcpSession: AgentSession {
         var preambleSent = false
         /// Stopped by you: what fails from here on is the session ending, not a problem to report.
         var stopped = false
+
+        /// Working on a prompt nobody listens to any more: what it still sends is dropped.
+        var isStopping: Bool { unanswered != nil && prompt?.id != unanswered }
     }
 
-    /// The prompt running; once interrupted its reply is gone and what the agent still sends for it is dropped.
+    /// Your turn, until it's answered or interrupted.
     private struct Prompt {
         let id: UUID
-        var reply: AgentTurn.Continuation?
+        let reply: AgentTurn.Continuation
     }
 
     private let peer: JSONRPCPeer
@@ -178,25 +188,26 @@ public final class AcpSession: AgentSession {
 
     // MARK: Turns
 
+    /// Asking over a reply still running interrupts it. Messages the agent wasn't sent yet go with this one.
     public func ask(_ text: String) throws -> AgentTurn {
         let (reply, continuation) = AgentTurn.makeStream()
         let id = UUID()
-        // One prompt at a time: a reply still running is interrupted, so it ends and the agent stops working on it.
-        if state.withLock({ $0.prompt?.reply != nil }) { interrupt() }
+        if state.withLock({ $0.prompt != nil }) { endReply() }
         state.withLock { state in
             // Your turn ends the agent's own: what comes next answers you.
             state.own?.finish()
             state.own = nil
+            state.unsent.append(text)
             state.prompt = Prompt(id: id, reply: continuation)
         }
         Task { [self] in
             do {
                 let sessionID = try await setup.value.sessionID
-                guard let blocks = promptBlocks(id, text, sessionID: sessionID) else { return }
-                // Ended in reading order, so what the agent sends right after its answer is a turn of its own.
-                peer.request("session/prompt", ACPWire.PromptParams(sessionId: sessionID, prompt: blocks)) { [self] answer in
-                    finishPrompt(id) { reply in Self.end(reply, with: answer) }
-                }
+                sendPrompt(sessionID)
+                guard let stopping = state.withLock({ $0.isStopping ? $0.unanswered : nil }) else { return }
+                try await Task.sleep(for: settings.stopLimit)
+                answered(stopping)
+                sendPrompt(sessionID)
             } catch {
                 finishPrompt(id) { $0.finish(throwing: error) }
             }
@@ -204,21 +215,30 @@ public final class AcpSession: AgentSession {
         return reply
     }
 
-    /// What to send for a prompt: the preamble too if it's the first one. Nil when it was interrupted before the
-    /// session opened, so the agent never hears of it.
-    private func promptBlocks(_ id: UUID, _ text: String, sessionID: String) -> [ACPWire.TextBlock]? {
-        state.withLock { state in
-            guard state.prompt?.id == id else { return nil }
-            guard state.prompt?.reply != nil else {
-                state.prompt = nil
-                return nil
-            }
+    /// Sends what you said, unless the agent still has a prompt to answer: its answer sends it then.
+    private func sendPrompt(_ sessionID: String) {
+        let prompt = state.withLock { state -> (id: UUID, blocks: [ACPWire.TextBlock])? in
+            guard let prompt = state.prompt, state.unanswered == nil, !state.unsent.isEmpty else { return nil }
+            let preamble = state.preambleSent ? nil : settings.preamble
+            let blocks = ([preamble].compactMap { $0 } + state.unsent).map { ACPWire.TextBlock(text: $0) }
+            state.preambleSent = true
+            state.unsent = []
+            state.unanswered = prompt.id
             // Known from the moment there's a prompt to cancel.
             state.sessionID = sessionID
-            defer { state.preambleSent = true }
-            let preamble = state.preambleSent ? nil : settings.preamble
-            return [preamble, text].compactMap { $0 }.map { ACPWire.TextBlock(text: $0) }
+            return (prompt.id, blocks)
         }
+        guard let prompt else { return }
+        // Ended in reading order, so what the agent sends right after its answer is a turn of its own.
+        peer.request("session/prompt", ACPWire.PromptParams(sessionId: sessionID, prompt: prompt.blocks)) { [self] answer in
+            answered(prompt.id)
+            finishPrompt(prompt.id) { reply in Self.end(reply, with: answer) }
+            sendPrompt(sessionID)
+        }
+    }
+
+    private func answered(_ id: UUID) {
+        state.withLock { if $0.unanswered == id { $0.unanswered = nil } }
     }
 
     private static func end(_ reply: AgentTurn.Continuation, with answer: Result<Data, Error>) {
@@ -248,16 +268,23 @@ public final class AcpSession: AgentSession {
         reply.map(finish)
     }
 
-    /// Stops the reply in progress: the prompt is cancelled and its approvals answered as cancelled; an own turn
-    /// can't be stopped in ACP v1, so it's only no longer delivered.
+    /// Stops the reply in progress: the prompt is cancelled and its approvals answered as cancelled, and a message the
+    /// agent wasn't sent yet never is. An own turn can't be stopped in ACP v1, so it's only no longer delivered.
     public func interrupt() {
-        let (sessionID, approvals) = state.withLock { state in
-            state.prompt?.reply?.finish()
-            state.prompt?.reply = nil
+        state.withLock { $0.unsent = [] }
+        endReply()
+    }
+
+    private func endReply() {
+        let (sessionID, approvals) = state.withLock { state -> (String?, [JSONRPCID]) in
             state.own?.finish()
             state.own = nil
+            // Only a prompt the agent was sent, and only once.
+            let sessionID = state.prompt.flatMap { $0.id == state.unanswered ? state.sessionID : nil }
+            state.prompt?.reply.finish()
+            state.prompt = nil
             defer { state.approvals = [:] }
-            return (state.prompt == nil ? nil : state.sessionID, state.approvals.values.map(\.id))
+            return (sessionID, state.approvals.values.map(\.id))
         }
         for id in approvals { try? peer.respond(to: id, with: ACPWire.PermissionResult.cancelled) }
         if let sessionID { try? peer.notify("session/cancel", ACPWire.SessionParams(sessionId: sessionID)) }
@@ -272,7 +299,7 @@ public final class AcpSession: AgentSession {
         let diedStarting = state.withLock { $0.sessionID == nil && !$0.stopped }
         if diedStarting { problemsContinuation.yield("Couldn't start the session: the agent stopped. Its log may say why.") }
         state.withLock { state in
-            state.prompt?.reply?.finish(throwing: AgentStopped())
+            state.prompt?.reply.finish(throwing: AgentStopped())
             state.prompt = nil
             state.own?.finish()
             state.own = nil
@@ -314,8 +341,16 @@ public final class AcpSession: AgentSession {
             let approval = ApprovalRequest(
                 id: "\(id)", tool: summary, summary: summary, spoken: request.toolCall.spokenAction,
                 canAlwaysAllow: request.options.contains { $0.kind == "allow_always" })
-            state.withLock { $0.approvals[approval.id] = (id, request.options) }
-            deliver(.approval(approval))
+            let isStopping = state.withLock { state in
+                if !state.isStopping { state.approvals[approval.id] = (id, request.options) }
+                return state.isStopping
+            }
+            // Left unanswered, it would keep the agent from ever stopping.
+            if isStopping {
+                try? peer.respond(to: id, with: ACPWire.PermissionResult.cancelled)
+            } else {
+                deliver(.approval(approval))
+            }
         case .request(let id, let method, _):
             try? peer.respond(to: id, with: JSONRPCError.methodNotFound(method))
         case .notification:
@@ -326,8 +361,9 @@ public final class AcpSession: AgentSession {
     /// To the prompt running; with none, to the agent's own turn, started if needed.
     private func deliver(_ reply: AgentReply) {
         let ownNews = state.withLock { state -> Int? in
+            guard !state.isStopping else { return nil }
             if let prompt = state.prompt {
-                prompt.reply?.yield(reply)
+                prompt.reply.yield(reply)
                 return nil
             }
             if state.own == nil {

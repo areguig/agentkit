@@ -2,6 +2,10 @@
 
 Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor version may change the API.
 
+## Unreleased
+
+- `AcpSession`: a message sent right after an interruption waits until the agent has stopped, so it's no longer refused and lost. Messages that wait are sent together. `stopLimit` says how long to wait for an agent that never confirms.
+
 ## 0.1.0
 
 First release.
