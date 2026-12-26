@@ -14,7 +14,7 @@ macOS 15 or later, Swift 6.2 or later. In `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/areguig/agentkit.git", .upToNextMinor(from: "0.1.0")),
+    .package(url: "https://github.com/areguig/agentkit.git", .upToNextMinor(from: "0.2.0")),
 ],
 targets: [
     .target(name: "MyApp", dependencies: [
