@@ -2,7 +2,7 @@
 
 Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor version may change the API.
 
-## Unreleased
+## 0.2.0
 
 - `AcpSession`: a message sent right after an interruption waits until the agent has stopped, so it's no longer refused and lost. Messages that wait are sent together. `stopLimit` says how long to wait for an agent that never confirms.
 - `AcpSession`: MCP servers are offered only to an agent that announces MCP over HTTP. `canUseServers` tells which case it is, and `preambleWithoutServers` is what the others are told instead.
