@@ -18,6 +18,9 @@ public final class AcpSession: AgentSession {
         public var directory: String
         /// Said once, before your first message: what the agent should know about your app.
         public var preamble: String?
+        /// Said instead of `preamble` to an agent that can't use `mcpServers`, so it isn't told of tools it doesn't have.
+        public var preambleWithoutServers: String?
+        /// Offered to an agent that announces MCP over HTTP.
         public var mcpServers: [MCPServer]
         public var ownTurnQuiet: Duration
         /// How long your next message waits for the agent to confirm it stopped the last one; then it's sent anyway.
@@ -96,6 +99,7 @@ public final class AcpSession: AgentSession {
     private struct Opened: Sendable {
         let sessionID: String
         let configOptions: [ACPWire.ConfigOption]
+        let canUseServers: Bool
     }
     public let ownTurns: AsyncStream<AgentTurn>
     private let ownTurnsContinuation: AsyncStream<AgentTurn>.Continuation
@@ -124,7 +128,9 @@ public final class AcpSession: AgentSession {
             let initialized = try await peer.request(
                 "initialize", ACPWire.InitializeParams(clientInfo: .init(name: AgentLog.appName, version: "1")),
                 as: ACPWire.InitializeResult.self)
-            let servers = settings.mcpServers.map { server in
+            let capabilities = initialized.agentCapabilities
+            let canUseServers = capabilities?.mcpCapabilities?.http == true
+            let servers = (canUseServers ? settings.mcpServers : []).map { server in
                 ACPWire.MCPServer(
                     name: server.name, url: server.url.absoluteString,
                     headers: server.headers.sorted { $0.key < $1.key }.map { .init(name: $0.key, value: $0.value) })
@@ -136,13 +142,12 @@ public final class AcpSession: AgentSession {
                 guard let id = session.sessionId else {
                     throw AgentFailure(message: "The agent started a session without an id.")
                 }
-                return Opened(sessionID: id, configOptions: session.configOptions)
+                return Opened(sessionID: id, configOptions: session.configOptions, canUseServers: canUseServers)
             }
             let reopen = ACPWire.ReopenSessionParams(sessionId: id, cwd: settings.directory, mcpServers: servers)
-            let capabilities = initialized.agentCapabilities
             if capabilities?.canResume == true {
                 let session = try await peer.request("session/resume", reopen, as: ACPWire.NewSessionResult.self)
-                return Opened(sessionID: id, configOptions: session.configOptions)
+                return Opened(sessionID: id, configOptions: session.configOptions, canUseServers: canUseServers)
             }
             guard capabilities?.loadSession == true else {
                 throw AgentFailure(message: "The agent can't pick up a session again.")
@@ -156,7 +161,7 @@ public final class AcpSession: AgentSession {
                 }
             }
             let session = try JSONDecoder().decode(ACPWire.NewSessionResult.self, from: answer)
-            return Opened(sessionID: id, configOptions: session.configOptions)
+            return Opened(sessionID: id, configOptions: session.configOptions, canUseServers: canUseServers)
         }
         Task { [self] in
             do {
@@ -189,6 +194,11 @@ public final class AcpSession: AgentSession {
         get async { try? await setup.value.sessionID }
     }
 
+    /// Whether the agent can use the MCP servers it was offered, once the session is open.
+    public var canUseServers: Bool {
+        get async { (try? await setup.value.canUseServers) ?? false }
+    }
+
     // MARK: Turns
 
     /// Asking over a reply still running interrupts it. Messages the agent wasn't sent yet go with this one.
@@ -205,12 +215,12 @@ public final class AcpSession: AgentSession {
         }
         Task { [self] in
             do {
-                let sessionID = try await setup.value.sessionID
-                sendPrompt(sessionID)
+                let session = try await setup.value
+                sendPrompt(session)
                 guard let stopping = state.withLock({ $0.isStopping ? $0.unanswered : nil }) else { return }
                 try await Task.sleep(for: settings.stopLimit)
                 answered(stopping)
-                sendPrompt(sessionID)
+                sendPrompt(session)
             } catch {
                 finishPrompt(id) { $0.finish(throwing: error) }
             }
@@ -219,27 +229,32 @@ public final class AcpSession: AgentSession {
     }
 
     /// Sends what you said, unless the agent still has a prompt to answer: its answer sends it then.
-    private func sendPrompt(_ sessionID: String) {
+    private func sendPrompt(_ session: Opened) {
         sending.lock()
         defer { sending.unlock() }
         let prompt = state.withLock { state -> (id: UUID, blocks: [ACPWire.TextBlock])? in
             guard let prompt = state.prompt, state.unanswered == nil, !state.unsent.isEmpty else { return nil }
-            let preamble = state.preambleSent ? nil : settings.preamble
+            let preamble = state.preambleSent ? nil : preamble(for: session)
             let blocks = ([preamble].compactMap { $0 } + state.unsent).map { ACPWire.TextBlock(text: $0) }
             state.preambleSent = true
             state.unsent = []
             state.unanswered = prompt.id
             // Known from the moment there's a prompt to cancel.
-            state.sessionID = sessionID
+            state.sessionID = session.sessionID
             return (prompt.id, blocks)
         }
         guard let prompt else { return }
         // Ended in reading order, so what the agent sends right after its answer is a turn of its own.
-        peer.request("session/prompt", ACPWire.PromptParams(sessionId: sessionID, prompt: prompt.blocks)) { [self] answer in
+        peer.request("session/prompt", ACPWire.PromptParams(sessionId: session.sessionID, prompt: prompt.blocks)) {
+            [self] answer in
             answered(prompt.id)
             finishPrompt(prompt.id) { reply in Self.end(reply, with: answer) }
-            sendPrompt(sessionID)
+            sendPrompt(session)
         }
+    }
+
+    private func preamble(for session: Opened) -> String? {
+        session.canUseServers ? settings.preamble : settings.preambleWithoutServers ?? settings.preamble
     }
 
     private func answered(_ id: UUID) {

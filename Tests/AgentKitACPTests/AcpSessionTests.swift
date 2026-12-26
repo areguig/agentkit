@@ -738,7 +738,7 @@ struct AcpSessionTests {
             headers: ["X-Run": "1", "Authorization": "Bearer t", "M": "2"])
         let session = AcpSession(
             channel: agent, settings: .init(directory: "/work", preamble: nil, mcpServers: [server], ownTurnQuiet: .seconds(1)))
-        let (_, newSession) = await agent.handshake()
+        let (_, newSession) = await agent.handshake(capabilities: Self.http)
         let sent = (newSession.params["mcpServers"] as? [[String: Any]])?.first
         #expect(sent?["type"] as? String == "http")
         #expect(sent?["name"] as? String == "app")
@@ -748,6 +748,68 @@ struct AcpSessionTests {
                 ["name": "Authorization", "value": "Bearer t"], ["name": "M", "value": "2"], ["name": "X-Run", "value": "1"],
             ])
         session.stop()
+    }
+
+    private static let http = #"{"mcpCapabilities":{"http":true}}"#
+
+    private func sessionWithServer(_ agent: FakeAgent, without: String?, reopening: String? = nil) -> AcpSession {
+        var settings = AcpSession.Settings(
+            directory: "/work", preamble: "Use the tool.",
+            mcpServers: [.init(name: "app", url: URL(string: "http://127.0.0.1:1/mcp")!)],
+            ownTurnQuiet: .seconds(1), reopening: reopening)
+        settings.preambleWithoutServers = without
+        return AcpSession(channel: agent, settings: settings)
+    }
+
+    @Test func anAgentWithMCPOverHTTPIsToldOfTheTools() async throws {
+        let agent = FakeAgent()
+        let session = sessionWithServer(agent, without: "No tool.")
+        await agent.handshake(capabilities: Self.http)
+        #expect(await session.canUseServers)
+        _ = try session.ask("Hi")
+        #expect(await agent.next().texts == ["Use the tool.", "Hi"])
+        session.stop()
+    }
+
+    @Test(arguments: ["{}", #"{"mcpCapabilities":{}}"#, #"{"mcpCapabilities":{"http":false,"sse":true}}"#])
+    func anAgentWithoutMCPOverHTTPGetsNoServersAndIsNotToldOfThem(capabilities: String) async throws {
+        let agent = FakeAgent()
+        let session = sessionWithServer(agent, without: "No tool.")
+        let (_, newSession) = await agent.handshake(capabilities: capabilities)
+        #expect((newSession.params["mcpServers"] as? [Any])?.isEmpty == true)
+        #expect(await !session.canUseServers)
+        _ = try session.ask("Hi")
+        #expect(await agent.next().texts == ["No tool.", "Hi"])
+        session.stop()
+    }
+
+    @Test func withoutAnotherPreambleTheUsualOneIsSaid() async throws {
+        let agent = FakeAgent()
+        let session = sessionWithServer(agent, without: nil)
+        await agent.handshake()
+        _ = try session.ask("Hi")
+        #expect(await agent.next().texts == ["Use the tool.", "Hi"])
+        session.stop()
+    }
+
+    @Test(arguments: [#""sessionCapabilities":{"resume":{}}"#, #""loadSession":true"#], [true, false])
+    func aReopenedSessionGetsTheServersOnlyOverHTTP(reopens: String, http: Bool) async {
+        let agent = FakeAgent()
+        let session = sessionWithServer(agent, without: nil, reopening: "s1")
+        agent.answer(
+            await agent.next(), #"{"protocolVersion":1,"agentCapabilities":{\#(reopens),"mcpCapabilities":{"http":\#(http)}}}"#)
+        let reopen = await agent.next()
+        #expect((reopen.params["mcpServers"] as? [Any])?.count == (http ? 1 : 0))
+        agent.answer(reopen, "{}")
+        #expect(await session.canUseServers == http)
+        session.stop()
+    }
+
+    @Test func aSessionThatNeverOpensCannotUseServers() async {
+        let agent = FakeAgent()
+        let session = sessionWithServer(agent, without: nil)
+        agent.close()
+        #expect(await !session.canUseServers)
     }
 
     @Test func aSessionWithoutAnIDIsAProblem() async {
