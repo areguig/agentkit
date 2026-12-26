@@ -67,9 +67,10 @@ final class FakeAgent: LineChannel, @unchecked Sendable {
 
     /// Answers `initialize` and `session/new`, and returns what the client asked for.
     @discardableResult
-    func handshake() async -> (initialize: Message, newSession: Message) {
+    func handshake(capabilities: String = "{}") async -> (initialize: Message, newSession: Message) {
         let initialize = await next()
-        answer(initialize, #"{"protocolVersion":1,"agentInfo":{"name":"fake","version":"0"}}"#)
+        answer(
+            initialize, #"{"protocolVersion":1,"agentInfo":{"name":"fake","version":"0"},"agentCapabilities":\#(capabilities)}"#)
         let newSession = await next()
         answer(newSession, #"{"sessionId":"s1","configOptions":\#(Self.options)}"#)
         return (initialize, newSession)

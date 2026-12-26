@@ -34,13 +34,18 @@ enum ACPWire {
         let agentCapabilities: AgentCapabilities?
     }
 
-    /// Only what the client needs to reopen a session; `resume` is an unstable part of ACP v1.
+    /// Only what the client needs to reopen a session and offer MCP servers; `resume` is an unstable part of ACP v1.
     struct AgentCapabilities: Decodable {
         let loadSession: Bool?
         let sessionCapabilities: SessionCapabilities?
+        let mcpCapabilities: MCPCapabilities?
 
         struct SessionCapabilities: Decodable {
             let resume: AnyJSON?
+        }
+
+        struct MCPCapabilities: Decodable {
+            let http: Bool?
         }
 
         var canResume: Bool { sessionCapabilities?.resume != nil }
