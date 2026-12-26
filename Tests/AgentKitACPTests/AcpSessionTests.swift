@@ -441,6 +441,28 @@ struct AcpSessionTests {
         session.stop()
     }
 
+    /// A cancel that overtook its prompt would leave a message you stopped running.
+    @Test func anInterruptAsThePromptIsWrittenIsSentAfterIt() async throws {
+        let agent = FakeAgent()
+        let session = session(agent, preamble: nil)
+        await agent.handshake()
+        agent.onSend = { line in
+            guard String(decoding: line, as: UTF8.self).contains(#"session\/prompt"#) else { return }
+            let interrupted = DispatchSemaphore(value: 0)
+            Thread.detachNewThread {
+                session.interrupt()
+                interrupted.signal()
+            }
+            // Time to overtake, if it can; when it has to wait for this write, that's the point.
+            _ = interrupted.wait(timeout: .now() + 0.3)
+        }
+        let turn = try session.ask("Delete the folder")
+        #expect(await agent.next().method == "session/prompt")
+        #expect(await agent.next().method == "session/cancel")
+        #expect(try await collect(turn).isEmpty)
+        session.stop()
+    }
+
     @Test func anAgentThatNeverConfirmsItStoppedStillHearsYou() async throws {
         let agent = FakeAgent()
         let session = session(agent, preamble: nil, stopLimit: .milliseconds(50))

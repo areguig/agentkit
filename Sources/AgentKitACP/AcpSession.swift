@@ -81,6 +81,9 @@ public final class AcpSession: AgentSession {
     private let channel: LineChannel
     private let settings: Settings
     private let state = Mutex(State())
+    /// Held from deciding to send or cancel a prompt until it's written, so a cancel never overtakes its prompt.
+    /// Recursive: a write that fails at once goes on to the next message from inside it.
+    private let sending = NSRecursiveLock()
     private let setup: Task<Opened, Error>
 
     /// Set while `session/load` replays the history: already delivered, so dropped.
@@ -217,6 +220,8 @@ public final class AcpSession: AgentSession {
 
     /// Sends what you said, unless the agent still has a prompt to answer: its answer sends it then.
     private func sendPrompt(_ sessionID: String) {
+        sending.lock()
+        defer { sending.unlock() }
         let prompt = state.withLock { state -> (id: UUID, blocks: [ACPWire.TextBlock])? in
             guard let prompt = state.prompt, state.unanswered == nil, !state.unsent.isEmpty else { return nil }
             let preamble = state.preambleSent ? nil : settings.preamble
@@ -271,11 +276,15 @@ public final class AcpSession: AgentSession {
     /// Stops the reply in progress: the prompt is cancelled and its approvals answered as cancelled, and a message the
     /// agent wasn't sent yet never is. An own turn can't be stopped in ACP v1, so it's only no longer delivered.
     public func interrupt() {
+        sending.lock()
+        defer { sending.unlock() }
         state.withLock { $0.unsent = [] }
         endReply()
     }
 
     private func endReply() {
+        sending.lock()
+        defer { sending.unlock() }
         let (sessionID, approvals) = state.withLock { state -> (String?, [JSONRPCID]) in
             state.own?.finish()
             state.own = nil

@@ -9,6 +9,8 @@ final class FakeAgent: LineChannel, @unchecked Sendable {
     private let says: AsyncThrowingStream<Data, Error>.Continuation
     private var received: AsyncStream<Data>.Iterator
     private let receivedContinuation: AsyncStream<Data>.Continuation
+    /// Runs as the client writes a line, before the agent has it.
+    var onSend: (@Sendable (Data) -> Void)?
 
     /// A message from the client.
     struct Message {
@@ -28,7 +30,10 @@ final class FakeAgent: LineChannel, @unchecked Sendable {
         receivedContinuation = continuation
     }
 
-    func send(_ line: Data) throws { receivedContinuation.yield(line) }
+    func send(_ line: Data) throws {
+        onSend?(line)
+        receivedContinuation.yield(line)
+    }
     func close() { says.finish() }
 
     func say(_ json: String) { says.yield(Data(json.utf8)) }
