@@ -53,8 +53,8 @@ final class FakeAgent: LineChannel, @unchecked Sendable {
         say(#"{"jsonrpc":"2.0","id":\#(id),"error":{"code":-32000,"message":"\#(reason)"}}"#)
     }
 
-    func update(_ updateJSON: String) {
-        say(#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":\#(updateJSON)}}"#)
+    func update(_ updateJSON: String, in session: String = "s1") {
+        say(#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"\#(session)","update":\#(updateJSON)}}"#)
     }
 
     static let options = """

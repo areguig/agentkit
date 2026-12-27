@@ -9,6 +9,9 @@ import Synchronization
 /// running, such as the result of background work, is a turn of its own; ACP v1 marks no end for those, so one ends
 /// after `ownTurnQuiet` without news, or at your next turn.
 ///
+/// Subagents the agent exposes are sessions of their own: what they say and do stays out of its turns. They go on when
+/// you interrupt; `subagentsAtWork` tells while they do, and `subagentApprovals` what they need your OK for.
+///
 /// With `reopening` set, it picks up a session that already exists, such as one you went on with in the agent's
 /// own CLI: through `session/resume` when the agent offers it, else `session/load`, whose replay of the history
 /// is not delivered again.
@@ -65,13 +68,29 @@ public final class AcpSession: AgentSession {
         /// Bumped by every update to an own turn, so only the last one's quiet timer ends it.
         var ownNews = 0
         var options: [ACPWire.ConfigOption] = []
-        var approvals: [String: (id: JSONRPCID, options: [ACPWire.PermissionOption])] = [:]
+        var approvals: [String: PendingApproval] = [:]
+        /// The subagents the agent announced, by session id, and whether each is at work.
+        var subagents: [String: Bool] = [:]
         var preambleSent = false
         /// Stopped by you: what fails from here on is the session ending, not a problem to report.
         var stopped = false
 
         /// Working on a prompt nobody listens to any more: what it still sends is dropped.
         var isStopping: Bool { unanswered != nil && prompt?.id != unanswered }
+
+        /// Forgets the approvals one session waits on, to answer them as cancelled.
+        mutating func takeApprovals(of subagent: String?) -> [JSONRPCID] {
+            let taken = approvals.filter { $0.value.subagent == subagent }
+            for key in taken.keys { approvals[key] = nil }
+            return taken.values.map(\.id)
+        }
+    }
+
+    private struct PendingApproval {
+        let id: JSONRPCID
+        let options: [ACPWire.PermissionOption]
+        /// The subagent that asks, by session id; nil for the agent itself.
+        let subagent: String?
     }
 
     /// Your turn, until it's answered or interrupted.
@@ -109,6 +128,10 @@ public final class AcpSession: AgentSession {
     private let modelsContinuation: AsyncStream<[String]>.Continuation
     public let options: AsyncStream<[AgentOption]>
     private let optionsContinuation: AsyncStream<[AgentOption]>.Continuation
+    public let subagentsAtWork: AsyncStream<Bool>
+    private let subagentsAtWorkContinuation: AsyncStream<Bool>.Continuation
+    public let subagentApprovals: AsyncStream<ApprovalRequest>
+    private let subagentApprovalsContinuation: AsyncStream<ApprovalRequest>.Continuation
     public let problems: AsyncStream<String>
     private let problemsContinuation: AsyncStream<String>.Continuation
 
@@ -121,6 +144,8 @@ public final class AcpSession: AgentSession {
         (details, detailsContinuation) = AsyncStream<String>.makeStream()
         (models, modelsContinuation) = AsyncStream<[String]>.makeStream()
         (options, optionsContinuation) = AsyncStream<[AgentOption]>.makeStream()
+        (subagentsAtWork, subagentsAtWorkContinuation) = AsyncStream<Bool>.makeStream()
+        (subagentApprovals, subagentApprovalsContinuation) = AsyncStream<ApprovalRequest>.makeStream()
         (problems, problemsContinuation) = AsyncStream<String>.makeStream()
         let replaying = Flag()
         self.replaying = replaying
@@ -289,7 +314,7 @@ public final class AcpSession: AgentSession {
     }
 
     /// Stops the reply in progress: the prompt is cancelled and its approvals answered as cancelled, and a message the
-    /// agent wasn't sent yet never is. An own turn can't be stopped in ACP v1, so it's only no longer delivered.
+    /// agent wasn't sent yet never is. Subagents go on, and so do their approvals. An own turn can't be stopped in ACP v1, so it's only no longer delivered.
     public func interrupt() {
         sending.lock()
         defer { sending.unlock() }
@@ -307,8 +332,7 @@ public final class AcpSession: AgentSession {
             let sessionID = state.prompt.flatMap { $0.id == state.unanswered ? state.sessionID : nil }
             state.prompt?.reply.finish()
             state.prompt = nil
-            defer { state.approvals = [:] }
-            return (sessionID, state.approvals.values.map(\.id))
+            return (sessionID, state.takeApprovals(of: nil))
         }
         for id in approvals { try? peer.respond(to: id, with: ACPWire.PermissionResult.cancelled) }
         if let sessionID { try? peer.notify("session/cancel", ACPWire.SessionParams(sessionId: sessionID)) }
@@ -327,8 +351,13 @@ public final class AcpSession: AgentSession {
             state.prompt = nil
             state.own?.finish()
             state.own = nil
+            // Gone with the agent, as far as anyone can tell.
+            if state.subagents.values.contains(true) { subagentsAtWorkContinuation.yield(false) }
+            state.subagents = [:]
         }
         ownTurnsContinuation.finish()
+        subagentsAtWorkContinuation.finish()
+        subagentApprovalsContinuation.finish()
         detailsContinuation.finish()
         modelsContinuation.finish()
         optionsContinuation.finish()
@@ -340,9 +369,13 @@ public final class AcpSession: AgentSession {
     private func receive(_ message: JSONRPCPeer.Incoming) {
         switch message {
         case .notification("session/update", let params):
-            guard !replaying.on.load(ordering: .sequentiallyConsistent),
-                let notification = try? JSONDecoder().decode(ACPWire.SessionNotification.self, from: params)
-            else { return }
+            guard let notification = try? JSONDecoder().decode(ACPWire.SessionNotification.self, from: params) else { return }
+            let isReplay = replaying.on.load(ordering: .sequentiallyConsistent)
+            if case .subagent(let id, let work) = notification.update {
+                // Replayed, it tells whose session that is, not what runs now.
+                return update(subagent: id, work: isReplay ? nil : work)
+            }
+            guard !isReplay, !isSubagent(notification.sessionId) else { return }
             switch notification.update {
             case .agentText(let text): deliver(.text(text))
             case .agentThought(let text): deliver(.activity(.thinking(text)))
@@ -353,7 +386,7 @@ public final class AcpSession: AgentSession {
                 deliver(.activity(.toolFinished(id: id, output: Activity.trimmed(output), failed: status == "failed")))
             case .configOptions(let options):
                 show(options)
-            case .other:
+            case .subagent, .other:
                 break
             }
         case .request(let id, "session/request_permission", let params):
@@ -365,13 +398,20 @@ public final class AcpSession: AgentSession {
             let approval = ApprovalRequest(
                 id: "\(id)", tool: summary, summary: summary, spoken: request.toolCall.spokenAction,
                 canAlwaysAllow: request.options.contains { $0.kind == "allow_always" })
+            let subagent = isSubagent(request.sessionId) ? request.sessionId : nil
             let isStopping = state.withLock { state in
-                if !state.isStopping { state.approvals[approval.id] = (id, request.options) }
-                return state.isStopping
+                // Only the agent itself stops; its subagents go on.
+                let isStopping = state.isStopping && subagent == nil
+                if !isStopping {
+                    state.approvals[approval.id] = PendingApproval(id: id, options: request.options, subagent: subagent)
+                }
+                return isStopping
             }
             // Left unanswered, it would keep the agent from ever stopping.
             if isStopping {
                 try? peer.respond(to: id, with: ACPWire.PermissionResult.cancelled)
+            } else if subagent != nil {
+                subagentApprovalsContinuation.yield(approval)
             } else {
                 deliver(.approval(approval))
             }
@@ -380,6 +420,22 @@ public final class AcpSession: AgentSession {
         case .notification:
             break
         }
+    }
+
+    /// Announced before anything else about it, at any depth.
+    private func isSubagent(_ sessionID: String) -> Bool {
+        state.withLock { $0.subagents[sessionID] != nil }
+    }
+
+    private func update(subagent id: String, work: ACPWire.SubagentWork?) {
+        let withdrawn = state.withLock { state -> [JSONRPCID] in
+            let before = state.subagents.values.contains(true)
+            state.subagents[id] = work.map { $0 == .running } ?? state.subagents[id] ?? false
+            let after = state.subagents.values.contains(true)
+            if after != before { subagentsAtWorkContinuation.yield(after) }
+            return work == .cancelled ? state.takeApprovals(of: id) : []
+        }
+        for id in withdrawn { try? peer.respond(to: id, with: ACPWire.PermissionResult.cancelled) }
     }
 
     /// To the prompt running; with none, to the agent's own turn, started if needed.

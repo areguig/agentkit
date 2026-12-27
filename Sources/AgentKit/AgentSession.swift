@@ -7,7 +7,7 @@ public typealias AgentTurn = AsyncThrowingStream<AgentReply, Error>
 public protocol AgentSession: Sendable {
     /// Sends one user turn and returns its reply. A reply still running is interrupted first.
     func ask(_ text: String) throws -> AgentTurn
-    /// Answers an approval the current turn is waiting on.
+    /// Answers an approval the current turn or a subagent is waiting on.
     func answer(_ request: ApprovalRequest, decision: ApprovalDecision) throws
     /// Stops the reply in progress; the current `ask` stream ends.
     func interrupt()
@@ -19,6 +19,11 @@ public protocol AgentSession: Sendable {
     var details: AsyncStream<String> { get }
     /// Turns the agent takes without being asked, such as telling what its background work found.
     var ownTurns: AsyncStream<AgentTurn> { get }
+    /// Whether subagents are at work, each time it changes: they go on after the turn that started them, so don't end
+    /// the conversation on them.
+    var subagentsAtWork: AsyncStream<Bool> { get }
+    /// What subagents ask your OK for. No turn carries these and none ends them: the subagent waits until `answer`.
+    var subagentApprovals: AsyncStream<ApprovalRequest> { get }
     /// Something that went wrong between turns, such as background work that can't be checked on.
     var problems: AsyncStream<String> { get }
     /// Models the agent offers, each time it lists them, for the switcher.
@@ -76,6 +81,8 @@ extension AgentSession {
     public var resumableID: String? { get async { nil } }
     public var details: AsyncStream<String> { AsyncStream { $0.finish() } }
     public var ownTurns: AsyncStream<AgentTurn> { AsyncStream { $0.finish() } }
+    public var subagentsAtWork: AsyncStream<Bool> { AsyncStream { $0.finish() } }
+    public var subagentApprovals: AsyncStream<ApprovalRequest> { AsyncStream { $0.finish() } }
     public var problems: AsyncStream<String> { AsyncStream { $0.finish() } }
     public var models: AsyncStream<[String]> { AsyncStream { $0.finish() } }
     public var options: AsyncStream<[AgentOption]> { AsyncStream { $0.finish() } }
