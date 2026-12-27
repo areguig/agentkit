@@ -9,8 +9,9 @@ import Synchronization
 /// running, such as the result of background work, is a turn of its own; ACP v1 marks no end for those, so one ends
 /// after `ownTurnQuiet` without news, or at your next turn.
 ///
-/// Subagents the agent exposes are sessions of their own: what they say and do stays out of its turns. They go on when
-/// you interrupt; `subagentsAtWork` tells while they do, and `subagentApprovals` what they need your OK for.
+/// With `Settings.subagents`, those the agent exposes are sessions of their own: what they say and do stays out of its
+/// turns. They go on when you interrupt; `subagentsAtWork` tells while they do, and `subagentApprovals` what they need
+/// your OK for.
 ///
 /// With `reopening` set, it picks up a session that already exists, such as one you went on with in the agent's
 /// own CLI: through `session/resume` when the agent offers it, else `session/load`, whose replay of the history
@@ -28,6 +29,9 @@ public final class AcpSession: AgentSession {
         public var ownTurnQuiet: Duration
         /// How long your next message waits for the agent to confirm it stopped the last one; then it's sent anyway.
         public var stopLimit = Duration.seconds(10)
+        /// Lets subagents go on when you interrupt. Only for an app that answers `subagentApprovals`: a subagent waits
+        /// until it does.
+        public var subagents = false
         /// Chosen as the session starts, by the name or id the agent gives it; unset keeps the agent's default.
         public var model: String?
         public var thinking: String?
@@ -68,7 +72,8 @@ public final class AcpSession: AgentSession {
         /// Bumped by every update to an own turn, so only the last one's quiet timer ends it.
         var ownNews = 0
         var options: [ACPWire.ConfigOption] = []
-        var approvals: [String: PendingApproval] = [:]
+        /// Not answered yet, oldest first.
+        var approvals: [PendingApproval] = []
         /// The subagents the agent announced, by session id, and whether each is at work.
         var subagents: [String: Bool] = [:]
         var preambleSent = false
@@ -80,13 +85,15 @@ public final class AcpSession: AgentSession {
 
         /// Forgets the approvals one session waits on, to answer them as cancelled.
         mutating func takeApprovals(of subagent: String?) -> [JSONRPCID] {
-            let taken = approvals.filter { $0.value.subagent == subagent }
-            for key in taken.keys { approvals[key] = nil }
-            return taken.values.map(\.id)
+            defer { approvals.removeAll { $0.subagent == subagent } }
+            return approvals.filter { $0.subagent == subagent }.map(\.id)
         }
+
+        var subagentApprovals: [ApprovalRequest] { approvals.filter { $0.subagent != nil }.map(\.request) }
     }
 
     private struct PendingApproval {
+        let request: ApprovalRequest
         let id: JSONRPCID
         let options: [ACPWire.PermissionOption]
         /// The subagent that asks, by session id; nil for the agent itself.
@@ -130,8 +137,8 @@ public final class AcpSession: AgentSession {
     private let optionsContinuation: AsyncStream<[AgentOption]>.Continuation
     public let subagentsAtWork: AsyncStream<Bool>
     private let subagentsAtWorkContinuation: AsyncStream<Bool>.Continuation
-    public let subagentApprovals: AsyncStream<ApprovalRequest>
-    private let subagentApprovalsContinuation: AsyncStream<ApprovalRequest>.Continuation
+    public let subagentApprovals: AsyncStream<[ApprovalRequest]>
+    private let subagentApprovalsContinuation: AsyncStream<[ApprovalRequest]>.Continuation
     public let problems: AsyncStream<String>
     private let problemsContinuation: AsyncStream<String>.Continuation
 
@@ -145,13 +152,16 @@ public final class AcpSession: AgentSession {
         (models, modelsContinuation) = AsyncStream<[String]>.makeStream()
         (options, optionsContinuation) = AsyncStream<[AgentOption]>.makeStream()
         (subagentsAtWork, subagentsAtWorkContinuation) = AsyncStream<Bool>.makeStream()
-        (subagentApprovals, subagentApprovalsContinuation) = AsyncStream<ApprovalRequest>.makeStream()
+        (subagentApprovals, subagentApprovalsContinuation) = AsyncStream<[ApprovalRequest]>.makeStream()
         (problems, problemsContinuation) = AsyncStream<String>.makeStream()
         let replaying = Flag()
         self.replaying = replaying
         setup = Task {
             let initialized = try await peer.request(
-                "initialize", ACPWire.InitializeParams(clientInfo: .init(name: AgentLog.appName, version: "1")),
+                "initialize",
+                ACPWire.InitializeParams(
+                    clientCapabilities: .init(subagents: settings.subagents ? .init() : nil),
+                    clientInfo: .init(name: AgentLog.appName, version: "1")),
                 as: ACPWire.InitializeResult.self)
             let capabilities = initialized.agentCapabilities
             let canUseServers = capabilities?.mcpCapabilities?.http == true
@@ -354,6 +364,8 @@ public final class AcpSession: AgentSession {
             // Gone with the agent, as far as anyone can tell.
             if state.subagents.values.contains(true) { subagentsAtWorkContinuation.yield(false) }
             state.subagents = [:]
+            if !state.subagentApprovals.isEmpty { subagentApprovalsContinuation.yield([]) }
+            state.approvals = []
         }
         ownTurnsContinuation.finish()
         subagentsAtWorkContinuation.finish()
@@ -403,16 +415,16 @@ public final class AcpSession: AgentSession {
                 // Only the agent itself stops; its subagents go on.
                 let isStopping = state.isStopping && subagent == nil
                 if !isStopping {
-                    state.approvals[approval.id] = PendingApproval(id: id, options: request.options, subagent: subagent)
+                    state.approvals.append(
+                        PendingApproval(request: approval, id: id, options: request.options, subagent: subagent))
                 }
+                if subagent != nil { subagentApprovalsContinuation.yield(state.subagentApprovals) }
                 return isStopping
             }
             // Left unanswered, it would keep the agent from ever stopping.
             if isStopping {
                 try? peer.respond(to: id, with: ACPWire.PermissionResult.cancelled)
-            } else if subagent != nil {
-                subagentApprovalsContinuation.yield(approval)
-            } else {
+            } else if subagent == nil {
                 deliver(.approval(approval))
             }
         case .request(let id, let method, _):
@@ -433,7 +445,9 @@ public final class AcpSession: AgentSession {
             state.subagents[id] = work.map { $0 == .running } ?? state.subagents[id] ?? false
             let after = state.subagents.values.contains(true)
             if after != before { subagentsAtWorkContinuation.yield(after) }
-            return work == .cancelled ? state.takeApprovals(of: id) : []
+            let withdrawn = work == .cancelled ? state.takeApprovals(of: id) : []
+            if !withdrawn.isEmpty { subagentApprovalsContinuation.yield(state.subagentApprovals) }
+            return withdrawn
         }
         for id in withdrawn { try? peer.respond(to: id, with: ACPWire.PermissionResult.cancelled) }
     }
@@ -467,7 +481,13 @@ public final class AcpSession: AgentSession {
     }
 
     public func answer(_ request: ApprovalRequest, decision: ApprovalDecision) throws {
-        guard let pending = state.withLock({ $0.approvals.removeValue(forKey: request.id) }) else { return }
+        let pending = state.withLock { state -> PendingApproval? in
+            guard let index = state.approvals.firstIndex(where: { $0.request.id == request.id }) else { return nil }
+            let pending = state.approvals.remove(at: index)
+            if pending.subagent != nil { subagentApprovalsContinuation.yield(state.subagentApprovals) }
+            return pending
+        }
+        guard let pending else { return }
         let preferred: [String] =
             switch decision {
             case .allowOnce: ["allow_once", "allow_always"]

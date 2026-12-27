@@ -22,8 +22,9 @@ public protocol AgentSession: Sendable {
     /// Whether subagents are at work, each time it changes: they go on after the turn that started them, so don't end
     /// the conversation on them.
     var subagentsAtWork: AsyncStream<Bool> { get }
-    /// What subagents ask your OK for. No turn carries these and none ends them: the subagent waits until `answer`.
-    var subagentApprovals: AsyncStream<ApprovalRequest> { get }
+    /// What subagents wait for your OK on now, oldest first, each time it changes. No turn carries these and none ends
+    /// them: a request stays until `answer`, or until its subagent no longer needs it.
+    var subagentApprovals: AsyncStream<[ApprovalRequest]> { get }
     /// Something that went wrong between turns, such as background work that can't be checked on.
     var problems: AsyncStream<String> { get }
     /// Models the agent offers, each time it lists them, for the switcher.
@@ -82,7 +83,7 @@ extension AgentSession {
     public var details: AsyncStream<String> { AsyncStream { $0.finish() } }
     public var ownTurns: AsyncStream<AgentTurn> { AsyncStream { $0.finish() } }
     public var subagentsAtWork: AsyncStream<Bool> { AsyncStream { $0.finish() } }
-    public var subagentApprovals: AsyncStream<ApprovalRequest> { AsyncStream { $0.finish() } }
+    public var subagentApprovals: AsyncStream<[ApprovalRequest]> { AsyncStream { $0.finish() } }
     public var problems: AsyncStream<String> { AsyncStream { $0.finish() } }
     public var models: AsyncStream<[String]> { AsyncStream { $0.finish() } }
     public var options: AsyncStream<[AgentOption]> { AsyncStream { $0.finish() } }

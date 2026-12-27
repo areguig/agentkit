@@ -13,7 +13,7 @@ enum ACPWire {
 
     struct InitializeParams: Encodable {
         let protocolVersion = ACPWire.protocolVersion
-        let clientCapabilities = ClientCapabilities()
+        let clientCapabilities: ClientCapabilities
         let clientInfo: Implementation
     }
 
@@ -21,8 +21,8 @@ enum ACPWire {
     struct ClientCapabilities: Encodable {
         let fs = FileSystem()
         let terminal = false
-        /// Subagents show up as sessions of their own, and go on when the main one's prompt is cancelled.
-        let subagents = Subagents()
+        /// With it, subagents show up as sessions of their own, and go on when the main one's prompt is cancelled.
+        let subagents: Subagents?
 
         struct Subagents: Encodable {}
 

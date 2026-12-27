@@ -4,8 +4,8 @@ Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor v
 
 ## Unreleased
 
-- `AcpSession`: subagents keep working when you interrupt the agent, with agents that expose them. What they say and do stays out of the agent's turns.
-- `subagentsAtWork` tells whether any is at work, and `subagentApprovals` what they need your OK for. Answer those with `answer`: a subagent waits until you do.
+- `AcpSession`: with `Settings.subagents` on, subagents keep working when you interrupt the agent, with agents that expose them. What they say and do stays out of the agent's turns.
+- `subagentsAtWork` tells whether any is at work, and `subagentApprovals` what they wait for your OK on. Turn the setting on only if your app answers those: a subagent waits until it does.
 
 ## 0.2.0
 

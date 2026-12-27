@@ -53,7 +53,7 @@ session.stop()
 
 A session also tells, as streams: `models` and `options` it offers, `details` of what it runs, `problems` between turns, and `ownTurns`, the ones the agent takes by itself when its background work ends.
 
-Subagents go on after a turn ends or is interrupted. `subagentsAtWork` tells whether any is at work. Listen to `subagentApprovals` too, and `answer` each one: a subagent waits until you do.
+With `subagents` on in the settings, an agent's subagents go on when you interrupt it. `subagentsAtWork` tells whether any is at work, and `subagentApprovals` lists what they wait for your OK on: `answer` each one, or that subagent waits forever.
 
 ## What's inside
 

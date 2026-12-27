@@ -6,9 +6,15 @@ import Testing
 
 @Suite(.timeLimit(.minutes(1)))
 struct SubagentTests {
+    private func session(_ agent: FakeAgent, reopening: String? = nil) -> AcpSession {
+        var settings = AcpSession.Settings(
+            directory: "/work", preamble: nil, ownTurnQuiet: .milliseconds(50), reopening: reopening)
+        settings.subagents = true
+        return AcpSession(channel: agent, settings: settings)
+    }
+
     private func open(_ agent: FakeAgent) async -> AcpSession {
-        let session = AcpSession(
-            channel: agent, settings: .init(directory: "/work", preamble: nil, ownTurnQuiet: .milliseconds(50)))
+        let session = session(agent)
         await agent.handshake()
         return session
     }
@@ -41,10 +47,30 @@ struct SubagentTests {
 
     @Test func tellsTheAgentItUnderstandsSubagents() async {
         let agent = FakeAgent()
-        let session = AcpSession(channel: agent, settings: .init(directory: "/work", preamble: nil, ownTurnQuiet: .seconds(1)))
+        let session = session(agent)
         let (initialize, _) = await agent.handshake()
         let capabilities = initialize.params["clientCapabilities"] as? [String: Any]
         #expect((capabilities?["subagents"] as? [String: Any])?.isEmpty == true)
+        session.stop()
+    }
+
+    /// Not told of subagents, the agent asks for them in its own name: such an app hears of everything in a turn.
+    @Test func anAppThatDoesNotAnswerSubagentsNeverHasOneWaiting() async throws {
+        let agent = FakeAgent()
+        let session = AcpSession(channel: agent, settings: .init(directory: "/work", preamble: nil, ownTurnQuiet: .seconds(1)))
+        let (initialize, _) = await agent.handshake()
+        let capabilities = try #require(initialize.params["clientCapabilities"] as? [String: Any])
+        #expect(capabilities["subagents"] == nil)
+
+        var reply = try session.ask("Clean up").makeAsyncIterator()
+        _ = await agent.next()
+        askPermission(agent, id: "sub", in: "s1")
+        guard case .approval(let request) = try await reply.next() else {
+            Issue.record("The approval isn't in the turn")
+            return
+        }
+        try session.answer(request, decision: .allowOnce)
+        #expect(outcome(await agent.next()) == ["outcome": "selected", "optionId": "yes"])
         session.stop()
     }
 
@@ -80,7 +106,7 @@ struct SubagentTests {
 
     @Test func aSubagentsOptionsAreNotTheAgents() async {
         let agent = FakeAgent()
-        let session = AcpSession(channel: agent, settings: .init(directory: "/work", preamble: nil, ownTurnQuiet: .seconds(1)))
+        let session = session(agent)
         var details = session.details.makeAsyncIterator()
         await agent.handshake()
         #expect(await details.next() == "Sonnet · low thinking")
@@ -159,7 +185,7 @@ struct SubagentTests {
         let prompt = await agent.next()
         agent.update(Self.subagent("a", Self.running))
         askPermission(agent, id: "sub", in: "a")
-        let request = try #require(await approvals.next())
+        let request = try #require(await approvals.next()?.first)
         #expect(request.summary == "rm build")
         #expect(request.spoken == "run a command")
 
@@ -172,6 +198,8 @@ struct SubagentTests {
         let answer = await agent.next()
         #expect(answer.id as? String == "sub")
         #expect(outcome(answer) == ["outcome": "selected", "optionId": "yes"])
+        // Nothing in between: the interruption left it open.
+        #expect(await approvals.next() == [])
         session.stop()
     }
 
@@ -187,7 +215,7 @@ struct SubagentTests {
         askPermission(agent, id: "main", in: "s1")
         #expect(outcome(await agent.next()) == ["outcome": "cancelled"])
         askPermission(agent, id: "sub", in: "a")
-        let request = try #require(await approvals.next())
+        let request = try #require(await approvals.next()?.first)
         try session.answer(request, decision: .deny)
         #expect(outcome(await agent.next()) == ["outcome": "selected", "optionId": "no"])
         session.stop()
@@ -201,26 +229,53 @@ struct SubagentTests {
             agent.update(Self.subagent(id, Self.running))
             askPermission(agent, id: "ask-\(id)", in: id)
         }
-        let first = try #require(await approvals.next())
-        let second = try #require(await approvals.next())
+        let first = try #require(await approvals.next()?.first)
+        let both = try #require(await approvals.next())
+        #expect(both.map(\.id) == ["ask-a", "ask-b"])
         // Done with one thing, it may still wait for your OK on another.
         agent.update(Self.subagent("b", Self.idle))
         agent.update(Self.subagent("a", #"{"state":"idle","stopReason":"cancelled"}"#))
         let withdrawn = await agent.next()
         #expect(withdrawn.id as? String == "ask-a")
         #expect(outcome(withdrawn) == ["outcome": "cancelled"])
+        #expect(await approvals.next()?.map(\.id) == ["ask-b"])
         // Answered already: only the other one's answer goes out.
         try session.answer(first, decision: .allowOnce)
-        try session.answer(second, decision: .allowOnce)
+        try session.answer(both[1], decision: .allowOnce)
         #expect(await agent.next().id as? String == "ask-b")
+        #expect(await approvals.next() == [])
         session.stop()
+    }
+
+    @Test func nothingWaitsForYouOnceTheAgentIsGone() async {
+        let agent = FakeAgent()
+        let session = await open(agent)
+        agent.update(Self.subagent("a", Self.running))
+        askPermission(agent, id: "sub", in: "a")
+        agent.close()
+        var seen: [[String]] = []
+        for await waiting in session.subagentApprovals { seen.append(waiting.map(\.id)) }
+        #expect(seen == [["sub"], []])
+    }
+
+    /// The agent's own approvals stay in its turns.
+    @Test func theAgentsOwnApprovalIsNotASubagents() async throws {
+        let agent = FakeAgent()
+        let session = await open(agent)
+        let reply = try session.ask("Clean up")
+        _ = await agent.next()
+        agent.update(Self.subagent("a", Self.running))
+        askPermission(agent, id: "main", in: "s1")
+        agent.close()
+        for await _ in session.subagentApprovals { Issue.record("No subagent asked") }
+        var asked = 0
+        do { for try await case .approval in reply { asked += 1 } } catch {}
+        #expect(asked == 1)
     }
 
     @Test func aReplayedSubagentIsKnownButNotAtWork() async throws {
         let agent = FakeAgent()
-        let session = AcpSession(
-            channel: agent,
-            settings: .init(directory: "/work", preamble: nil, ownTurnQuiet: .milliseconds(50), reopening: "s1"))
+        let session = session(agent, reopening: "s1")
         var own = session.ownTurns.makeAsyncIterator()
         agent.answer(await agent.next(), #"{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}"#)
         let load = await agent.next()
