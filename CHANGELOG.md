@@ -2,6 +2,11 @@
 
 Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor version may change the API.
 
+## Unreleased
+
+- `AcpSession`: with `Settings.subagents` on, subagents keep working when you interrupt the agent, with agents that expose them. What they say and do stays out of the agent's turns.
+- `subagentsAtWork` tells whether any is at work, and `subagentApprovals` what they wait for your OK on. Turn the setting on only if your app answers those: a subagent waits until it does.
+
 ## 0.2.0
 
 - `AcpSession`: a message sent right after an interruption waits until the agent has stopped, so it's no longer refused and lost. Messages that wait are sent together. `stopLimit` says how long to wait for an agent that never confirms.

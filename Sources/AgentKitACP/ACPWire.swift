@@ -13,7 +13,7 @@ enum ACPWire {
 
     struct InitializeParams: Encodable {
         let protocolVersion = ACPWire.protocolVersion
-        let clientCapabilities = ClientCapabilities()
+        let clientCapabilities: ClientCapabilities
         let clientInfo: Implementation
     }
 
@@ -21,6 +21,10 @@ enum ACPWire {
     struct ClientCapabilities: Encodable {
         let fs = FileSystem()
         let terminal = false
+        /// With it, subagents show up as sessions of their own, and go on when the main one's prompt is cancelled.
+        let subagents: Subagents?
+
+        struct Subagents: Encodable {}
 
         struct FileSystem: Encodable {
             let readTextFile = false
@@ -186,10 +190,12 @@ enum ACPWire {
         case toolCall(id: String, title: String, input: String)
         case toolCallUpdate(id: String, status: String?, output: String)
         case configOptions([ConfigOption])
+        /// A subagent announced or changed; no `work` when that part didn't change.
+        case subagent(id: String, work: SubagentWork?)
         case other
 
         private enum CodingKeys: String, CodingKey {
-            case sessionUpdate, content, toolCallId, title, status, rawInput, configOptions
+            case sessionUpdate, content, toolCallId, title, status, rawInput, configOptions, sessionId, state
         }
 
         init(from decoder: Decoder) throws {
@@ -213,6 +219,11 @@ enum ACPWire {
             case "config_option_update":
                 self = .configOptions(
                     (try? container.decode([LossyOption].self, forKey: .configOptions))?.compactMap(\.option) ?? [])
+            case "subagent_update":
+                self = .subagent(
+                    id: try container.decode(String.self, forKey: .sessionId),
+                    work: container.contains(.state)
+                        ? SubagentWork(try? container.decode(SubagentState.self, forKey: .state)) : nil)
             default:
                 self = .other
             }
@@ -222,6 +233,28 @@ enum ACPWire {
         private struct ToolContent: Decodable {
             let content: TextBlock?
         }
+    }
+
+    enum SubagentWork: Equatable {
+        case running
+        /// Idle, or nobody can tell any more.
+        case stopped
+        case cancelled
+
+        /// A cleared state means nothing is known to run; one from a newer agent doesn't say that work ended.
+        init?(_ state: SubagentState?) {
+            switch state?.state {
+            case "running", "requires_action": self = .running
+            case "idle": self = state?.stopReason == "cancelled" ? .cancelled : .stopped
+            case "unknown", nil: self = .stopped
+            default: return nil
+            }
+        }
+    }
+
+    struct SubagentState: Decodable {
+        let state: String
+        let stopReason: String?
     }
 
     /// Skips options the client can't use (toggles) instead of failing the whole list.

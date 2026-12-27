@@ -844,6 +844,8 @@ struct AcpSessionTests {
         for await _ in session.details {}
         for await _ in session.models {}
         for await _ in session.options {}
+        for await _ in session.subagentsAtWork { Issue.record("no subagent was at work") }
+        for await _ in session.subagentApprovals { Issue.record("unexpected approval") }
     }
 
     @Test func theAgentGoingAwayEndsItsOwnTurn() async throws {
