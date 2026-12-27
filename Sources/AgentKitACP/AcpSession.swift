@@ -407,8 +407,9 @@ public final class AcpSession: AgentSession {
                 return
             }
             let summary = request.toolCall.title ?? "use a tool"
+            // Its own id: the agent's may be the number 1 for one request and the string "1" for another.
             let approval = ApprovalRequest(
-                id: "\(id)", tool: summary, summary: summary, spoken: request.toolCall.spokenAction,
+                id: UUID().uuidString, tool: summary, summary: summary, spoken: request.toolCall.spokenAction,
                 canAlwaysAllow: request.options.contains { $0.kind == "allow_always" })
             let subagent = isSubagent(request.sessionId) ? request.sessionId : nil
             let isStopping = state.withLock { state in

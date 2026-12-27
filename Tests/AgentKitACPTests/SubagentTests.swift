@@ -33,9 +33,13 @@ struct SubagentTests {
     private static let done = #"{"stopReason":"end_turn"}"#
 
     private func askPermission(_ agent: FakeAgent, id: String, in session: String) {
+        askPermission(agent, rawID: "\"\(id)\"", in: session)
+    }
+
+    private func askPermission(_ agent: FakeAgent, rawID: String, in session: String) {
         agent.say(
             #"""
-            {"jsonrpc":"2.0","id":"\#(id)","method":"session/request_permission","params":{"sessionId":"\#(session)",
+            {"jsonrpc":"2.0","id":\#(rawID),"method":"session/request_permission","params":{"sessionId":"\#(session)",
              "toolCall":{"toolCallId":"t1","title":"rm build","kind":"execute"},
              "options":[{"optionId":"yes","name":"Yes","kind":"allow_once"},{"optionId":"no","name":"No","kind":"reject_once"}]}}
             """#.replacingOccurrences(of: "\n", with: ""))
@@ -231,18 +235,47 @@ struct SubagentTests {
         }
         let first = try #require(await approvals.next()?.first)
         let both = try #require(await approvals.next())
-        #expect(both.map(\.id) == ["ask-a", "ask-b"])
+        #expect(both.first == first && both.count == 2)
         // Done with one thing, it may still wait for your OK on another.
         agent.update(Self.subagent("b", Self.idle))
         agent.update(Self.subagent("a", #"{"state":"idle","stopReason":"cancelled"}"#))
         let withdrawn = await agent.next()
         #expect(withdrawn.id as? String == "ask-a")
         #expect(outcome(withdrawn) == ["outcome": "cancelled"])
-        #expect(await approvals.next()?.map(\.id) == ["ask-b"])
+        #expect(await approvals.next() == [both[1]])
         // Answered already: only the other one's answer goes out.
         try session.answer(first, decision: .allowOnce)
         try session.answer(both[1], decision: .allowOnce)
         #expect(await agent.next().id as? String == "ask-b")
+        #expect(await approvals.next() == [])
+        session.stop()
+    }
+
+    /// A number and a string that read the same are two requests in JSON-RPC. Answered last first, so taking the first
+    /// match would show.
+    @Test(arguments: [("1", #""1""#), (#""1""#, "1")])
+    func eachAnswerGoesToItsOwnRequest(agents: String, subagents: String) async throws {
+        let agent = FakeAgent()
+        let session = await open(agent)
+        var approvals = session.subagentApprovals.makeAsyncIterator()
+        var reply = try session.ask("Clean up").makeAsyncIterator()
+        _ = await agent.next()
+        agent.update(Self.subagent("a", Self.running))
+        askPermission(agent, rawID: agents, in: "s1")
+        askPermission(agent, rawID: subagents, in: "a")
+        guard case .approval(let main) = try await reply.next() else {
+            Issue.record("The agent's approval isn't in its turn")
+            return
+        }
+        let sub = try #require(await approvals.next()?.first)
+
+        try session.answer(sub, decision: .deny)
+        try session.answer(main, decision: .allowOnce)
+        for (raw, option) in [(subagents, "no"), (agents, "yes")] {
+            let answer = await agent.next()
+            #expect(outcome(answer) == ["outcome": "selected", "optionId": option])
+            #expect((answer.id is String) == raw.hasPrefix("\""))
+        }
         #expect(await approvals.next() == [])
         session.stop()
     }
@@ -253,9 +286,9 @@ struct SubagentTests {
         agent.update(Self.subagent("a", Self.running))
         askPermission(agent, id: "sub", in: "a")
         agent.close()
-        var seen: [[String]] = []
-        for await waiting in session.subagentApprovals { seen.append(waiting.map(\.id)) }
-        #expect(seen == [["sub"], []])
+        var seen: [Int] = []
+        for await waiting in session.subagentApprovals { seen.append(waiting.count) }
+        #expect(seen == [1, 0])
     }
 
     /// The agent's own approvals stay in its turns.
