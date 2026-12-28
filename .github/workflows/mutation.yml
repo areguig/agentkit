@@ -1,9 +1,7 @@
 name: Mutation testing
 
-# Pull requests: the files they change. Every week, or by hand: everything.
+# Every week, or by hand: everything. Not on pull requests, to spare the few macOS runners.
 on:
-  pull_request:
-    paths: ["Sources/**.swift"]
   schedule:
     - cron: "0 4 * * 1"
   workflow_dispatch:
@@ -30,19 +28,12 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
       - name: Files to mutate
         id: files
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
           TARGET: ${{ matrix.target }}
         run: |
-          if [ -n "$BASE" ]; then
-            files=$(git diff --name-only --diff-filter=d "$BASE...HEAD" -- "Sources/$TARGET/")
-          else
-            files=$(git ls-files "Sources/$TARGET/")
-          fi
+          files=$(git ls-files "Sources/$TARGET/")
           echo "list=$(echo "$files" | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
       - name: Install Muter
         if: steps.files.outputs.list != ' '

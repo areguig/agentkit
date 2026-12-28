@@ -70,7 +70,7 @@ With `subagents` on in the settings, an agent's subagents go on when you interru
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Every change runs the tests on two Xcode versions, and mutation testing on the files it touches.
+See [CONTRIBUTING.md](CONTRIBUTING.md). Every change runs the tests on two Xcode versions, and mutation testing runs on the whole package each week.
 
 ## License
 
