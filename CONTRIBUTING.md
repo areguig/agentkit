@@ -26,7 +26,7 @@ brew install muter-mutation-testing/formulae/muter
 scripts/mutation.sh Sources/AgentKit/LoginShell.swift
 ```
 
-CI runs it on the files a pull request changes, and on everything each week. For each change no test noticed, add a test, or say in the pull request why it makes no difference.
+CI runs it on everything each week, not on pull requests. Run it yourself on the files you change. For each change no test noticed, add a test, or say in the pull request why it makes no difference.
 
 ## Releasing
 
