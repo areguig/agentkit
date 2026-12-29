@@ -2,10 +2,11 @@
 
 Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor version may change the API.
 
-## Unreleased
+## 0.3.0
 
 - `AcpSession`: with `Settings.subagents` on, subagents keep working when you interrupt the agent, with agents that expose them. What they say and do stays out of the agent's turns.
 - `subagentsAtWork` tells whether any is at work, and `subagentApprovals` what they wait for your OK on. Turn the setting on only if your app answers those: a subagent waits until it does.
+- `ApprovalRequest.id` is now unique to each request, no longer the agent's own id, so an answer always reaches the request it's for.
 
 ## 0.2.0
 
